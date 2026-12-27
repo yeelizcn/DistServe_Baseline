@@ -98,7 +98,7 @@ async def body(cfg, phase, run_id, output, cfg_sha):
     status = 'INVALID'
     try:
         start = time.monotonic_ns()
-        async with test_or_real_factory(cfg)(cfg, output) as runtime:
+        async with test_or_real_factory(cfg)(dict(cfg, _runtime_run_id=run_id), output) as runtime:
             stage = 'verifying-runtime'
             devices = tuple(runtime.device_map)
             if not cfg['test_only'] and (len(devices) != 8 or len(set(devices)) != 8 or None in devices):
@@ -142,7 +142,7 @@ async def body(cfg, phase, run_id, output, cfg_sha):
         await asyncio.to_thread(write_tables, output, result)
         atomic_json(output / 'run.json', dict(**common, **{k: checked[k] for k in ('T0_ns', 'end_ns', 'JCT_s')},
                                              setup_and_warmup_s=setup_time_s, device_map=devices,
-                                             worker_task_id=os.environ.get('NEUBOX_TASK_ID'), mechanism=proof))
+                                             worker_task_id=getattr(runtime, 'task_id', os.environ.get('NEUBOX_TASK_ID')), mechanism=proof))
         atomic_json(output / 'validation.json', dict(run_id=run_id, status='LOCAL_PASS', test_only=cfg['test_only']))
         if heartbeat_task.done():
             heartbeat_task.result()
@@ -152,7 +152,8 @@ async def body(cfg, phase, run_id, output, cfg_sha):
         with suppress(asyncio.CancelledError, Exception):
             await heartbeat_task
         atomic_json(output / 'exit.json', dict(run_id=run_id, status=status, returncode=0 if status == 'COMPLETE' else 1))
-    frozen_files(output, sorted(REQUIRED))
+    names = REQUIRED | ({'mechanism.jsonl'} if (output / 'mechanism.jsonl').is_file() else set())
+    frozen_files(output, sorted(names))
 
 
 async def with_deadline(cfg, phase, run_id, output, cfg_sha):

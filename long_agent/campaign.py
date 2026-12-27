@@ -117,7 +117,8 @@ def intent_for(config, step):
     return dict(campaign_id=config['campaign_id'], logical_id=step['logical_id'], run_id=rid,
                 epoch_s=now / 1e9, workdir=step['cwd'], devices=step['devices'], timeout_s=step['timeout_s'],
                 output_path=str(Path(step['output_root']) / rid),
-                argv=[a.replace('{run_id}', rid).replace('{output}', str(Path(step['output_root']) / rid)) for a in step['argv']])
+                argv=['/usr/bin/env', '--chdir='+step['cwd'], '--',
+                      *[a.replace('{run_id}', rid).replace('{output}', str(Path(step['output_root']) / rid)) for a in step['argv']]])
 
 
 def check_g4(config, step):

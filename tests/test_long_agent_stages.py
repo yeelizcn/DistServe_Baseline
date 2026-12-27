@@ -110,6 +110,41 @@ class StageBoundaries(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(captured[1].cancelled)
         self.assertEqual((e.request_outputs,e.request_lifetime_events), ({},{}))
 
+    async def test_cpu_fixture_of_ascend_scheduler_runtime(self):
+        import tempfile
+        from long_agent.dataset import validate_rows
+        from long_agent.metrics import recompute
+        from long_agent.npu_runtime import Runtime
+        from long_agent.replay import replay
+        import itertools,json
+        from test_long_agent import row
+        class FakeNPU:
+            def __init__(self, root, idx, pages): self.idx=idx
+            def step(self, inputs, offsets, pages, *, prefill):
+                return [50]*len(inputs)
+            def device_memory(self): return dict(fixture=True, logical_device=self.idx)
+            def export_pages(self,pages): return list(pages)
+            def import_pages(self,pages,payload):
+                if len(pages)!=len(payload): raise RuntimeError('bad fixture migration')
+                return 196608*16*len(pages)
+        data=validate_rows((json.dumps(raw)+'\n').encode() for raw in [row('a',0),row('a',1,1),row('b',0)])
+        with tempfile.TemporaryDirectory() as t, patch('long_agent.npu_runtime.NPUQwen',FakeNPU):
+            rt=Runtime(list(range(8)),Path(t),Path(t),prefill_pages=8,decode_pages=12)
+            try:
+                await rt.start()
+                self.assertTrue(await rt.reset_and_assert_empty())
+                events=[]
+                await asyncio.wait_for(replay(data,rt.backend,events.append,run_id='fixture',
+                                    clock=itertools.count(start=0,step=1_000_000).__next__),5)
+                result=recompute(data,events,'fixture')
+                self.assertEqual(result['summary']['output_tokens'],9)
+                self.assertTrue(await rt.assert_drained())
+                proof=await rt.evidence()
+                self.assertEqual(proof['p_to_d_transfers'],2)
+                self.assertEqual(set(proof['device_memory']),set(range(8)))
+            finally:
+                await rt.close()
+
     async def test_context_dynamic_actual_call_boundary(self):
         p = self.setup_stage('P', p_batch=4, p_tokens=16384, max_gpu=1080)
         await p._step()

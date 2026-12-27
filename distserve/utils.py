@@ -1,5 +1,4 @@
 import numpy as np
-import psutil
 import random
 import subprocess as sp
 import torch
@@ -55,6 +54,7 @@ def get_gpu_memory_usage(gpu: int = 0):
 
 def get_cpu_memory() -> int:
     """Returns the total CPU memory of the node in bytes."""
+    import psutil
     return psutil.virtual_memory().total
 
 

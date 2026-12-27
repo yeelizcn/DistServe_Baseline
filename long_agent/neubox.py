@@ -50,7 +50,9 @@ class NeuBox:
             detail = self.command('result', entry['task_id'])
             if (detail.get('task_id') == entry['task_id'] and detail.get('user_id') == self.owner and
                 detail.get('mode') == 'argv' and detail.get('command_argv') == intent['argv'] and
-                detail.get('target') == {'type': 'host'} and detail.get('workdir') == intent['workdir'] and
+                detail.get('target') == {'type': 'host'} and
+                (detail.get('workdir') == intent['workdir'] or (detail.get('workdir') is None and
+                  intent['argv'][:3] == ['/usr/bin/env', '--chdir='+intent['workdir'], '--'])) and
                 type(detail.get('created_at')) in (int, float) and
                 intent['epoch_s']-5 <= detail['created_at'] <= intent['epoch_s']+180):
                 candidates.append(entry['task_id'])
@@ -77,22 +79,51 @@ class NeuBox:
         result = detail.get('result') or {}
         error = result.get('error')
         terminal = type(detail.get('finished_at')) in (int, float)
-        sandbox_name = detail.get('sandbox_name')
-        # Clean completed v2 task is terminal only after Worker cleanup. On
-        # error, require an independent sandbox listing when its name is known.
-        released = terminal and state == 'completed' and (not error) and result.get('returncode') == 0
-        if terminal and not released:
-            if state == 'cancelled' and detail.get('started_at') is None and not detail.get('devices'):
-                released = True
-            elif sandbox_name:
-                snapshot = self.command('list', '--sandboxes')
-                if isinstance(snapshot, dict) and isinstance(snapshot.get('sandboxes'), list):
-                    released = all(r.get('name') != sandbox_name for r in snapshot['sandboxes'])
+        release = self.release(detail) if terminal else dict(confirmed=False)
         return dict(state=state.upper(), returncode=result.get('returncode'), timed_out=result.get('timed_out'),
                     error=error if isinstance(error, str) and re.fullmatch(r'[a-z0-9_;-]{1,100}', error) else
-                    'worker_error' if error else None, resources_released=bool(released),
+                    'worker_error' if error else None, resources_released=release['confirmed'], release_evidence=release,
                     **{k: detail[k] for k in ('created_at','started_at','finished_at','execution_started_at',
                                                'effective_timeout_seconds') if k in detail})
+
+    def release(self, detail):
+        """No pass based only on command exit; reconcile live Worker records too."""
+        task, devices, count = detail['task_id'], detail.get('devices'), detail.get('device_num')
+        started, finished = detail.get('started_at'), detail.get('finished_at')
+        if not isinstance(devices, list) or type(count) is not int or not isinstance(finished, (float, int)):
+            return dict(confirmed=False)
+        if started is None and detail.get('status') == 'cancelled' and not devices:
+            return dict(confirmed=True, never_allocated=True)
+        if not isinstance(started, (float, int)) or len(set(devices)) != count:
+            return dict(confirmed=False)
+        sandboxes = self.command('list', '--sandboxes').get('sandboxes')
+        if not isinstance(sandboxes, list):
+            return dict(confirmed=False)
+        # The running site may omit sandbox_name in result. Independently
+        # reconcile own live sandbox by allocation and creation window.
+        suspected = [row for row in sandboxes if row.get('owner') == self.owner and
+                     ((detail.get('sandbox_name') and row.get('name') == detail['sandbox_name']) or
+                      (isinstance(row.get('created_at'), (float,int)) and
+                       started-5 <= row['created_at'] <= finished+5 and
+                       set(row.get('devices') or ()) == set(devices)))]
+        inventory_known = count == 0
+        reserved = []
+        snapshot_epoch_s = None
+        if count:
+            snapshot = self.command('devices')
+            snapshot_epoch_s = snapshot.get('collected_at')
+            all_cards = snapshot.get('devices')
+            if (snapshot.get('available') is True and isinstance(snapshot_epoch_s, (int,float)) and
+                snapshot_epoch_s >= finished and isinstance(all_cards, list)):
+                cards = [r for r in all_cards if r.get('device') in devices]
+                inventory_known = (len(cards) == count and {r.get('device') for r in cards} == set(devices) and
+                                   all(r.get('reservations_known') is True and isinstance(r.get('reservations'), list)
+                                       for r in cards))
+                reserved = [r['device'] for r in cards if any(x.get('task_id') == task
+                            for x in (r.get('reservations') or ()))]
+        return dict(confirmed=bool(inventory_known and not reserved and not suspected),
+                    reservation_inventory_known=inventory_known, reservation_snapshot_epoch_s=snapshot_epoch_s,
+                    own_task_reserved_devices=reserved, matching_own_sandboxes=len(suspected), devices=devices)
 
     def verify(self, step, job):
         output = Path(job['output_path'])
