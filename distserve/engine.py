@@ -161,7 +161,8 @@ class LLMEngine:
         Called by self.context_engine or self.decoding_engine when a new output token
         is generated
         """
-        self.request_outputs[request_id].put_nowait(step_output)
+        if not step_output.request.cancelled:
+            self.request_outputs[request_id].put_nowait(step_output)
 
     def _on_new_lifetime_event_callback(self, request_id: int, event: LifetimeEvent, dont_add_if_dup: bool = False):
         """
@@ -169,6 +170,8 @@ class LLMEngine:
         is generated
         """
         # if dont_add_if_dup == True and self.request_lifetime_events[request_id][-1].event_type == event.event_type, don't add it
+        if request_id not in self.request_lifetime_events:
+            return  # a cancelled token-only stream already withdrew its collector
         if dont_add_if_dup and \
             len(self.request_lifetime_events[request_id]) > 0 and \
                 self.request_lifetime_events[request_id][-1].event_type == event.event_type:
@@ -271,11 +274,15 @@ class LLMEngine:
         """
         logger.info("Starting LLMEngine's event loops")
         assert self.engine_initialized, "Engine not initialized. Please call engine.initialize() before starting event loops."
-        await asyncio.gather(
-            self.context_engine.start_event_loop(),
-            self.decoding_engine.start_event_loop(),
-            self._start_my_event_loop()
-        )
+        jobs = [asyncio.create_task(coro) for coro in (
+            self.context_engine.start_event_loop(), self.decoding_engine.start_event_loop(),
+            self._start_my_event_loop())]
+        try:
+            await asyncio.gather(*jobs)
+        finally:
+            for job in jobs:
+                job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
 
     async def generate(
         self,
@@ -284,6 +291,8 @@ class LLMEngine:
         sampling_params: SamplingParams,
         arrival_time: Optional[float] = None,
         request_id: Optional[int] = None,
+        *,
+        token_ids_only: bool = False,
     ) -> AsyncGenerator[StepOutput, None]:
         """
         generate - Generate outputs for one request
@@ -292,6 +301,13 @@ class LLMEngine:
         used in a for loop. For example, `async for output in engine.generate(...)`
         """
         assert self.engine_initialized, "Engine not initialized. Please call engine.initialize() before generating."
+        if token_ids_only != bool(getattr(self.decoding_sched_config, 'continuous_long_agent', False)):
+            raise ValueError('token-only replay and continuous long-agent scheduling must be enabled together')
+        if token_ids_only and (not prompt_token_ids or not sampling_params.ignore_eos
+                               or sampling_params.temperature != 0):
+            raise ValueError('token-ID replay requires a nonempty input and fixed greedy decoding')
+        if request_id is not None and request_id in self.request_outputs:
+            raise ValueError('request ID already active')
         req = create_request(
             prompt,
             prompt_token_ids,
@@ -300,9 +316,31 @@ class LLMEngine:
             self.tokenizer,
             arrival_time,
             request_id,
+            token_ids_only=token_ids_only,
         )
+        if req.request_id in self.request_outputs:
+            raise ValueError('request ID already active')
         self.request_outputs[req.request_id] = asyncio.Queue()
         self.request_lifetime_events[req.request_id] = []
+
+        if token_ids_only:
+            delivered = False
+            try:
+                self._on_new_lifetime_event_callback(req.request_id, LifetimeEvent(LifetimeEventType.Issued))
+                self.context_engine.add_request(req)
+                while True:
+                    step_output = await self.request_outputs[req.request_id].get()
+                    yield step_output
+                    if step_output.is_finished:
+                        delivered = True
+                        return
+            finally:
+                if not delivered:
+                    # In-flight workers may still reference this request. The
+                    # opt-in schedulers reap it after forward/migration fences.
+                    req.cancelled = True
+                self.request_outputs.pop(req.request_id, None)
+                self.request_lifetime_events.pop(req.request_id, None)
 
         self._on_new_lifetime_event_callback(req.request_id, LifetimeEvent(LifetimeEventType.Issued))
         self.context_engine.add_request(req)

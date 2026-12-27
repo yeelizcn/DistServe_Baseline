@@ -176,19 +176,22 @@ class Request:
         prompt: str,
         prompt_token_ids: List[int],
         sampling_params: SamplingParams = SamplingParams(),
-        priority: int = 0
+        priority: int = 0,
+        token_ids_only: bool = False
     ):
         # static states
         self.arrival_time = arrival_time
         self.request_id = request_id
         self.prompt = prompt
         self.prompt_token_ids = prompt_token_ids
+        self.token_ids_only = token_ids_only
         self.sampling_params = sampling_params
 
         # dynamic states
         self.generated_tokens = []
         self.generated_token_ids = []
         self.is_finished = False
+        self.cancelled = False
         self.is_running = False
 
         self.process_time = 0.0
@@ -213,7 +216,7 @@ class Request:
                 self.is_finished = True
 
     def add_generated_token(self, token: str, token_id: int):
-        if self.get_output_len() > self.sampling_params.max_tokens:
+        if self.get_output_len() >= self.sampling_params.max_tokens:
             raise ValueError(
                 f"The generated tokens exceed the maximum output length {self.sampling_params.max_tokens}\
                 for request {self.request_id}."
@@ -347,9 +350,14 @@ class BatchedRequests:
         Note: the order of generated tokens should align with self.requests.
         """
         assert self.start_time is not None, "the batch has not been started"
+        if len(generated_tokens) != len(self.requests) or len(generated_tokens_ids) != len(self.requests):
+            raise RuntimeError("worker step token count differs from batch membership")
         for request, generated_token, generated_token_id in zip(
             self.requests, generated_tokens, generated_tokens_ids
         ):
+            if request.cancelled:
+                request.is_finished = True
+                continue
             request.last_step_time = end_time
             request.add_process_time(end_time - self.start_time)
             request.add_generated_token(generated_token, generated_token_id)
@@ -385,6 +393,8 @@ def create_request(
     tokenizer,
     arrival_time: Optional[float] = None,
     request_id: Optional[int] = None,
+    *,
+    token_ids_only: bool = False,
 ) -> Request:
     if request_id is None:
         request_id = next(request_counter)
@@ -393,7 +403,7 @@ def create_request(
         prompt_token_ids = tokenizer.encode(prompt)
     if prompt is None:
         assert prompt_token_ids is not None
-        prompt = tokenizer.decode(prompt_token_ids)
+        prompt = '' if token_ids_only else tokenizer.decode(prompt_token_ids)
     if arrival_time is None:
         arrival_time = time.time()
     return Request(
@@ -402,6 +412,7 @@ def create_request(
         prompt,
         prompt_token_ids,
         sampling_params,
+        token_ids_only=token_ids_only,
     )
 
 

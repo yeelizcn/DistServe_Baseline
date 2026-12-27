@@ -49,12 +49,14 @@ class StepOutput:
     It contains the information of corresponding request and the generated tokens until this step.
     """
 
-    def __init__(self, request: Request, new_token: str, new_token_id: int):
+    def __init__(self, request: Request, new_token: str, new_token_id: int, producer_stage: str = None):
         self.request = request
         self.request_id = request.request_id
         self.prompt = request.prompt
         self.new_token = new_token
         self.new_token_id = new_token_id
+        self.producer_stage = producer_stage
+        self.token_seq = request.get_output_len()
         self.is_finished = request.is_finished
 
     def __repr__(self) -> str:
@@ -136,6 +138,8 @@ class SingleStageLLMEngine(ABC):
         )
         
         self.scheduler: ContextStageScheduler | DecodingStageScheduler = self._get_scheduler()
+        if getattr(self.scheduler, 'long_agent', False):
+            self.scheduler.discard_source = self.clear_migrated_blocks_callback
 
         logger.info(f"Scheduler: {self.scheduler}")
         logger.info(f"Block manager: {self.block_manager}")
@@ -359,7 +363,13 @@ class ContextStageLLMEngine(SingleStageLLMEngine):
                     
                 end_time = time.time()
                 generated_tokens = []
-                for gen_token_id in generated_tokens_ids:
+                finished_requests = self.batches_in_pipeline[0].requests
+                if len(finished_requests) != len(generated_tokens_ids):
+                    raise RuntimeError('worker step token count differs from batch membership')
+                for request, gen_token_id in zip(finished_requests, generated_tokens_ids):
+                    if request.token_ids_only:
+                        generated_tokens.append('')
+                        continue
                     try:
                         token = self.tokenizer.decode(gen_token_id)
                     except Exception as e:
@@ -377,7 +387,7 @@ class ContextStageLLMEngine(SingleStageLLMEngine):
                 for request, new_token, new_token_id in zip(
                     finished_batch.requests, generated_tokens, generated_tokens_ids
                 ):
-                    step_output = StepOutput(request, new_token, new_token_id)
+                    step_output = StepOutput(request, new_token, new_token_id, producer_stage="P")
                     self.engine_on_new_lifetime_event_callback(
                         request.request_id,
                         LifetimeEvent(LifetimeEventType.ContextEnd)
@@ -423,7 +433,13 @@ class ContextStageLLMEngine(SingleStageLLMEngine):
                 self.print_engine_status()
                 await asyncio.sleep(PRINT_STATUS_INTERVAL)
 
-        await asyncio.gather(event_loop1(), event_loop2())
+        jobs = [asyncio.create_task(f()) for f in (event_loop1, event_loop2)]
+        try:
+            await asyncio.gather(*jobs)
+        finally:
+            for job in jobs:
+                job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
         
     def print_engine_status(self):
         self.scheduler.print_status()
@@ -613,7 +629,13 @@ class DecodingStageLLMEngine(SingleStageLLMEngine):
                 generated_tokens_ids = await self.batches_ret_futures[0]
                 end_time = time.time()
                 generated_tokens = []
-                for gen_token_id in generated_tokens_ids:
+                finished_requests = self.batches_in_pipeline[0].requests
+                if len(finished_requests) != len(generated_tokens_ids):
+                    raise RuntimeError('worker step token count differs from batch membership')
+                for request, gen_token_id in zip(finished_requests, generated_tokens_ids):
+                    if request.token_ids_only:
+                        generated_tokens.append('')
+                        continue
                     try:
                         token = self.tokenizer.decode(gen_token_id)
                     except Exception as e:
@@ -631,7 +653,7 @@ class DecodingStageLLMEngine(SingleStageLLMEngine):
                 ):
                     self.engine_on_new_step_output_callback(
                         request.request_id,
-                        StepOutput(request, new_token, new_token_id)
+                        StepOutput(request, new_token, new_token_id, producer_stage="D")
                     )
                     if request.is_finished:
                         self.engine_on_new_lifetime_event_callback(
@@ -673,7 +695,15 @@ class DecodingStageLLMEngine(SingleStageLLMEngine):
                 self.print_engine_status()
                 await asyncio.sleep(PRINT_STATUS_INTERVAL)
                 
-        await asyncio.gather(event_loop1(), event_loop2(), event_loop3())
+        jobs = [asyncio.create_task(f()) for f in (event_loop1, event_loop2, event_loop3)]
+        try:
+            await asyncio.gather(*jobs)
+        finally:
+            for job in jobs:
+                job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
+            if getattr(self.scheduler, 'long_agent', False):
+                await self.scheduler.close_transfers()
     
     def print_engine_status(self):
         self.block_manager.print_block_usage()

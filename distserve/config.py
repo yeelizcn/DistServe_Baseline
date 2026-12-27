@@ -130,7 +130,8 @@ class DecodingStageSchedConfig:
         max_batch_size: int,
         max_tokens_per_batch: int,
         model_name: str = None,
-        waiting_block_prop_threshold: float = 0.05
+        waiting_block_prop_threshold: float = 0.05,
+        continuous_long_agent: bool = False,
     ):
         assert policy in [
             "fcfs",
@@ -143,6 +144,7 @@ class DecodingStageSchedConfig:
         self.max_tokens_per_batch = max_tokens_per_batch
         self.model_name = model_name
         self.waiting_block_prop_threshold = waiting_block_prop_threshold
+        self.continuous_long_agent = continuous_long_agent
 
 _TORCH_DTYPE_MAP = {"fp16": torch.half, "fp32": torch.float32}
 

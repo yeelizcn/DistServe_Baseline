@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+import asyncio
 import copy
 from typing import List, Callable, Tuple
 import warnings
@@ -123,6 +124,13 @@ class DecodingStageFCFSScheduler(DecodingStageScheduler):
         self.parallel_config = copy.deepcopy(parallel_config)
         self.block_manager = block_manager
         self.engine_migrate_block_callback = engine_migrate_block_callback
+        self.long_agent = getattr(sched_config, 'continuous_long_agent', False)
+        if self.long_agent and (parallel_config.pipeline_parallel_size != 1 or
+                                sched_config.max_tokens_per_batch < sched_config.max_batch_size):
+            raise ValueError('long-agent decode requires PP=1 and one token per active sequence')
+        self.pending_transfers = {}
+        self.reservations = {}
+        self.discard_source = None
 
     def _get_block_needed(self, length: int):
         block_size = self.block_manager.cache_config.block_size
@@ -152,6 +160,8 @@ class DecodingStageFCFSScheduler(DecodingStageScheduler):
     # Requests-related methods
     async def add_request(self, migrating_req: MigratingRequest) -> None:
         # We take a simple approach here: Accept any request that comes in.
+        if self.long_agent and self._budget_pages(migrating_req.req) > self.block_manager.max_num_gpu_blocks:
+            raise ValueError('request cannot fit even alone on this D replica')
         self.unaccepted_queue.append(migrating_req)
 
     def abort_request(self, request_id: int) -> None:
@@ -178,12 +188,81 @@ class DecodingStageFCFSScheduler(DecodingStageScheduler):
         return self.batch_queues[last_stage_index]
 
     def pop_finished_requests(self) -> List[Request]:
-        return self._get_last_stage_batch().pop_finished_requests()
+        finished = self._get_last_stage_batch().pop_finished_requests()
+        if self.long_agent:
+            for req in finished:
+                self.reservations.pop(req.request_id)
+        return finished
+
+    def _budget_pages(self, req):
+        # D processes the first output from P as input, but never processes
+        # the last output as input. Reserve through the last actual write.
+        return self._get_block_needed(req.get_input_len() + req.sampling_params.max_tokens - 1)
+
+    def _take_continuous_batch(self):
+        curr = self.batch_queues[0]
+        for req in list(curr.requests):
+            if req.cancelled:
+                curr.requests.remove(req)
+                self._discard_local(req)
+        for req in list(self.waiting_queue):
+            if req.cancelled:
+                self.waiting_queue.remove(req)
+                self._discard_local(req)
+            elif len(curr) < self.sched_config.max_batch_size:
+                self.waiting_queue.remove(req)
+                curr.add_request(req)
+            else:
+                break
+        return curr
+
+    def _discard_local(self, req):
+        self.block_manager.free_blocks(req.request_id)
+        self.block_manager.engine_remote_call_all_workers_async('clear_request_resource', req.request_id)
+        self.reservations.pop(req.request_id)
+
+    async def _poll_transfers(self):
+        for rid, (migration, task) in list(self.pending_transfers.items()):
+            if not task.done():
+                continue
+            # Raise any native transport error before a D forward reads the page.
+            task.result()
+            del self.pending_transfers[rid]
+            if migration.req.cancelled:
+                self._discard_local(migration.req)
+            else:
+                self.waiting_queue.append(migration.req)
+        while self.unaccepted_queue:
+            migration = self.unaccepted_queue[0]
+            req = migration.req
+            if req.cancelled:
+                if self.discard_source is None:
+                    raise RuntimeError('P cleanup callback missing')
+                self.discard_source(migration)
+                self.unaccepted_queue.pop(0)
+                continue
+            pages = self._budget_pages(req)
+            if (len(self.reservations) >= self.sched_config.max_batch_size or
+                pages + sum(self.reservations.values()) > self.block_manager.max_num_gpu_blocks):
+                break
+            self.unaccepted_queue.pop(0)
+            self.reservations[req.request_id] = pages
+            task = asyncio.create_task(self.engine_migrate_block_callback(migration))
+            self.pending_transfers[req.request_id] = (migration, task)
+
+    async def close_transfers(self):
+        tasks = [task for _, task in self.pending_transfers.values()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def get_next_batch(self) -> BatchedRequests:
         self.cur_index = (
             self.cur_index + 1
         ) % self.parallel_config.pipeline_parallel_size
+
+        if self.long_agent:
+            return self._take_continuous_batch()
 
         # Check whether the blocks on GPU is enough for the next batch.
         # If not, swap out the last request
@@ -245,6 +324,9 @@ class DecodingStageFCFSScheduler(DecodingStageScheduler):
         logger.info(f"(decoding) {len(self.unaccepted_queue)} unaccepted, {len(self.waiting_queue)} waiting, {self.get_processing_num_requests()} processing")
 
     async def post_process(self) -> None:
+        if self.long_agent:
+            await self._poll_transfers()
+            return
         def should_accept(migrating_req: MigratingRequest) -> bool:
             return sum([self._get_block_needed(len(req.prompt_token_ids))
                         for req in self.waiting_queue

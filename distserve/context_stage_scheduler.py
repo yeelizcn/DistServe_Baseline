@@ -109,6 +109,9 @@ class ContextStageFCFSScheduler(ContextStageScheduler):
         """
         Add a request to the scheduler.
         """
+        if request.token_ids_only and (request.get_input_len() > self.sched_config.max_tokens_per_batch
+                                       or self._get_block_needed(request.get_input_len()) > self.block_manager.max_num_gpu_blocks):
+            raise ValueError('request cannot fit even alone on this P replica')
         self.waiting_queue.append(request)
 
     def abort_request(self, request_id: int) -> None:
@@ -158,6 +161,9 @@ class ContextStageFCFSScheduler(ContextStageScheduler):
     
         while len(self.waiting_queue) > 0:
             request = self.waiting_queue[0]
+            if request.cancelled:
+                self.waiting_queue.pop(0)
+                continue
             if _check_add_to_cur_batch(request):
                 next_batch.add_request(request)
                 self.waiting_queue.pop(0)

@@ -5,6 +5,6 @@ setup(
     version="0.0.1",
     author="Yinmin Zhong, Shengyu Liu",
     description="Disaggregated inference engine for LLMs.",
-    packages=["distserve", "simdistserve"],
+    packages=["distserve", "simdistserve", "long_agent"],
     zip_safe=False,
 )
