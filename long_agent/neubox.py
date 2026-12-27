@@ -31,8 +31,14 @@ class NeuBox:
         return json.loads(completed.stdout)
 
     def submit(self, intent):
+        limits = []
+        for key,flag in (('cpu_cores','--cpu'),('mem_gib','--mem')):
+            if key in intent:
+                if type(intent[key]) is not int or intent[key] <= 0:
+                    raise ValueError('invalid explicit host cap')
+                limits.extend([flag,str(intent[key])])
         r = self.command('submit', '--device-num', str(intent['devices']), '--timeout',
-                         f"{intent['timeout_s']}s", '--workdir', intent['workdir'], '--', *intent['argv'])
+                         f"{intent['timeout_s']}s", *limits, '--workdir', intent['workdir'], '--', *intent['argv'])
         if not isinstance(r, dict) or not r.get('task_id'):
             raise ValueError('submission result has no verifiable task id')
         # Store fields needed for the recovery ledger, not raw logs/credentials.
@@ -131,6 +137,13 @@ class NeuBox:
         if sha256_file(config) != step['task_config_sha256']:
             return False
         inputs = load_json(config)
+        if step.get('phase') == 'bundle-A':
+            from .verify_bundle import verify_bundle
+            detail = self.command('result', job['task_id'])
+            if detail.get('user_id') != self.owner:
+                return False
+            verify_bundle(output, config, detail, self.command('devices'), expected_run_id=job['run_id'])
+            return True
         run = load_json(output / 'run.json')
         detail = self.command('result', job['task_id'])
         if (run.get('worker_task_id') != job['task_id'] or detail.get('task_id') != job['task_id'] or

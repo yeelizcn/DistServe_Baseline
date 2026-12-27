@@ -19,9 +19,9 @@ def rank_valid(rank):
             len(set(rank['ids'])) == 3 and rank['scores'] == sorted(rank['scores'], reverse=True))
 
 
-def run(model_root, out, run_id):
+def run(model_root, out, run_id, *, allocation_run_id=None):
     out.mkdir(exist_ok=False)
-    task, physical = bind(run_id, 2)
+    task, physical = bind(run_id, 2, allocation_run_id=allocation_run_id)
     import torch
     import torch_npu  # registers logical NPU devices after allocation validation
     if torch.npu.device_count() != 2:
@@ -115,8 +115,9 @@ def main():
     p.add_argument('run_id')
     p.add_argument('model_root', type=Path)
     p.add_argument('output', type=Path)
+    p.add_argument('--allocation-run-id', help='running eight-card parent Worker run ID')
     a = p.parse_args()
-    run(a.model_root, a.output, a.run_id)
+    run(a.model_root, a.output, a.run_id, allocation_run_id=a.allocation_run_id)
 
 
 if __name__ == '__main__':

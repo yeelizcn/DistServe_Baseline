@@ -52,6 +52,14 @@ def validate(config):
     steps, seen = config['steps'], set()
     if not steps:
         raise ValueError('no steps')
+    if config.get('allocation_mode') == 'single-eight-card-bundle':
+        npu = [s for s in steps if s.get('devices')]
+        if (len(npu) != 1 or npu[0].get('phase') != 'bundle-A' or npu[0].get('devices') != 8 or
+            type(npu[0].get('cpu_cores')) is not int or npu[0]['cpu_cores'] <= 0 or
+            type(npu[0].get('mem_gib')) is not int or npu[0]['mem_gib'] <= 0):
+            raise ValueError('exactly one eight-card bundle with explicit host caps required')
+    elif any(s.get('phase') == 'bundle-A' for s in steps):
+        raise ValueError('bundle-A requires the single allocation mode')
     for step in steps:
         name = step['logical_id']
         if not LOGICAL.fullmatch(name) or name in seen or not set(step['needs']) <= seen:
@@ -117,6 +125,7 @@ def intent_for(config, step):
     return dict(campaign_id=config['campaign_id'], logical_id=step['logical_id'], run_id=rid,
                 epoch_s=now / 1e9, workdir=step['cwd'], devices=step['devices'], timeout_s=step['timeout_s'],
                 output_path=str(Path(step['output_root']) / rid),
+                **{k: step[k] for k in ('cpu_cores','mem_gib') if k in step},
                 argv=['/usr/bin/env', '--chdir='+step['cwd'], '--',
                       *[a.replace('{run_id}', rid).replace('{output}', str(Path(step['output_root']) / rid)) for a in step['argv']]])
 
@@ -273,6 +282,8 @@ def main():
             if old.get(key, {}).get('state') == 'VALID' and adapter.verify(step, old[key]) is not True:
                 raise ValueError(f'previously valid step no longer verifies: {key}')
         return
+    if any(s['devices'] for s in config['steps']) and config.get('allocation_mode') != 'single-eight-card-bundle':
+        raise ValueError('user authorization requires a single eight-card bundle, not independent NPU submissions')
     check_live_permit(config)
     root.mkdir(parents=True, exist_ok=True)
     with exclusive(root / 'controller.lock'):

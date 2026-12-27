@@ -296,7 +296,7 @@ async def factory(config,output):
         if (model/name).stat().st_size!=record['bytes'] or (not name.endswith('.safetensors') and
               sha256_file(model/name)!=record['sha256']):
             raise ValidationError('runtime model path differs from the audited manifest')
-    task,physical=bind(config['_runtime_run_id'],8)
+    task,physical=bind(config['_runtime_run_id'],8,allocation_run_id=config.get('allocation_run_id'))
     os.environ['DISTSERVE_LOAD_BACKEND']='ascend-long-agent'
     import torch
     import torch_npu

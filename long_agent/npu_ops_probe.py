@@ -6,6 +6,7 @@ import getpass
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -17,36 +18,94 @@ def cli(*args):
                                      timeout=20, check=True).stdout)
 
 
-def bind(run_id, count):
-    rows = cli('tasks', '--all', '-u', getpass.getuser(), '--command', run_id)['queue']
-    own = [r for r in rows if r.get('status') == 'running' and r.get('user_id') == getpass.getuser()
-           and r.get('kind') == 'task' and run_id in r.get('command_argv', [])]
-    if len(own) != 1 or own[0].get('device_num') != count or len(own[0].get('devices', [])) != count:
-        raise RuntimeError('cannot prove exactly the requested own NeuBox devices')
-    expected = set(own[0]['devices'])
-    inventory = cli('devices')['devices']
-    ids = sorted(int(r['npu_id']) for r in inventory if r['device'] in expected and
-                 r.get('mapping_certain') is True and not r.get('identity_ambiguous'))
-    if len(set(ids)) != count:
+_SAFE_RUN_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,120}')
+_VISIBILITY_KEYS = ('ASCEND_RT_VISIBLE_DEVICES', 'ASCEND_VISIBLE_DEVICES')
+
+
+def _mapped_ids(assigned, inventory):
+    rows = {}
+    for row in inventory:
+        device = row.get('device')
+        if device not in assigned:
+            continue
+        raw_id = row.get('npu_id')
+        if (device in rows or row.get('mapping_certain') is not True or row.get('identity_ambiguous') or
+                not (type(raw_id) is int and raw_id >= 0 or
+                     isinstance(raw_id, str) and re.fullmatch(r'[0-9]+', raw_id))):
+            raise RuntimeError('NeuBox allocation does not have a unique physical NPU mapping')
+        rows[device] = int(raw_id)
+    if rows.keys() != assigned or len(set(rows.values())) != len(assigned):
         raise RuntimeError('NeuBox allocation does not have a unique physical NPU mapping')
-    for k in ('ASCEND_RT_VISIBLE_DEVICES', 'ASCEND_VISIBLE_DEVICES'):
-        if os.environ.get(k):
-            previous = os.environ[k].split(',')
-            if set(previous) != {str(i) for i in ids}:
-                raise RuntimeError(f'{k} disagrees with the assigned NPU set')
-    os.environ['ASCEND_RT_VISIBLE_DEVICES'] = ','.join(map(str,ids))
-    return own[0]['task_id'], ids
+    return sorted(rows.values())
+
+
+def bind(run_id, count, *, allocation_run_id=None):
+    """Return Worker task ID and this process's ordered physical NPU subset.
+
+    A standalone phase needs its own exact-size task. A bundled phase uses
+    the unique running argv task for the parent ID, never the child ID, and
+    must bind in a fresh process before Torch/TorchNPU can cache visibility.
+    """
+    bundled = allocation_run_id is not None
+    lookup_id = allocation_run_id if bundled else run_id
+    for value in (run_id, lookup_id):
+        if not isinstance(value, str) or not _SAFE_RUN_ID.fullmatch(value):
+            raise ValueError('invalid run ID for NeuBox allocation binding')
+    if type(count) is not int or count < 0 or (bundled and count not in (1, 2, 8)):
+        raise ValueError('invalid requested NPU count')
+    if bundled and ('torch' in sys.modules or 'torch_npu' in sys.modules):
+        raise RuntimeError('bundled NPU allocation must be bound before importing Torch or TorchNPU')
+
+    owner = getpass.getuser()
+    rows = cli('tasks', '--all', '-u', owner, '--command', re.escape(lookup_id))['queue']
+    own = []
+    for row in rows:
+        argv = row.get('command_argv')
+        if (row.get('status') == 'running' and row.get('user_id') == owner and row.get('kind') == 'task' and
+                (not bundled or row.get('mode') == 'argv') and isinstance(argv, list) and
+                all(isinstance(arg, str) for arg in argv) and lookup_id in argv):
+            own.append(row)
+    if len(own) != 1:
+        raise RuntimeError('cannot prove a unique running own NeuBox argv task')
+
+    allocation = own[0]
+    task_id, devices = allocation.get('task_id'), allocation.get('devices')
+    required = 8 if bundled else count
+    if (not isinstance(task_id, str) or not task_id or type(allocation.get('device_num')) is not int or
+            allocation['device_num'] != required or not isinstance(devices, list) or len(devices) != required or
+            any(not isinstance(device, str) or not device for device in devices) or len(set(devices)) != required):
+        raise RuntimeError('cannot prove exactly the requested own NeuBox devices')
+    parent = _mapped_ids(set(devices), cli('devices')['devices'])
+    ids = parent[:count]
+    selected = {str(i) for i in ids}
+    allowed = (selected, {str(i) for i in parent}) if bundled else (selected,)
+    for key in _VISIBILITY_KEYS:
+        value = os.environ.get(key)
+        if value is None or (not bundled and not value):
+            continue
+        previous = value.split(',')
+        if set(previous) not in allowed or (bundled and len(previous) != len(set(previous))):
+            raise RuntimeError(f'{key} disagrees with the assigned NPU set')
+
+    visible = ','.join(map(str, ids))
+    # Validate both inherited masks before changing either one. Only narrow
+    # within the proven eight-device parent; never widen an existing mask.
+    if bundled and 'ASCEND_VISIBLE_DEVICES' in os.environ:
+        os.environ['ASCEND_VISIBLE_DEVICES'] = visible
+    os.environ['ASCEND_RT_VISIBLE_DEVICES'] = visible
+    return task_id, ids
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('run_id')
     p.add_argument('out', type=Path)
+    p.add_argument('--allocation-run-id', help='running eight-card parent Worker run ID')
     a = p.parse_args()
     if a.out.exists():
         raise RuntimeError('probe output exists')
     a.out.mkdir()
-    task, assigned = bind(a.run_id, 1)
+    task, assigned = bind(a.run_id, 1, allocation_run_id=a.allocation_run_id)
     import torch
     import torch_npu
     torch.set_num_threads(2)
