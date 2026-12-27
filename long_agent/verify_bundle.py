@@ -5,7 +5,7 @@ import signal
 from pathlib import Path
 
 from .artifacts import load_json
-from .bundle import PHASES, require, require_unattended, validate
+from .bundle import PHASES, read_unattended_precheck, require, require_unattended, validate
 from .dataset import sha256_file
 from .verify_numerics import verify_g1, verify_kernels
 from .verify_run import verify_run
@@ -36,7 +36,10 @@ def verify_bundle(root, config_path, worker, inventory, *, expected_run_id):
     require(verdict.get('status') == ('BUNDLE_COMPLETED_PENDING_WORKER_RELEASE' if formal else 'PREREQUISITES_ONLY') and
             verdict.get('formal_runs') == (3 if formal else 0), 'bundle did not complete its intended scope')
     if formal:
-        require_unattended(cfg)
+        read_unattended_precheck(cfg)
+        gate = root/'unattended'/'gate.json'
+        gate_hash = sha256_file(gate)
+        require_unattended(dict(cfg,unattended_gate=str(gate),unattended_gate_sha256=gate_hash))
     summary = {}
     for phase in (*PHASES, *(('R1','R2','R3') if formal else ())):
         dir = root/phase
@@ -60,6 +63,8 @@ def verify_bundle(root, config_path, worker, inventory, *, expected_run_id):
         else:
             run = load_json(sub/'run.json')
             actual = load_json(dir/'config.json')
+            if phase.startswith('R'):
+                require(actual.get('unattended_gate_sha256') == gate_hash, 'different formal subrun U gate')
             require(run.get('worker_task_id') == task and run.get('device_map') == physical and
                     run.get('phase') == ('G4' if phase.startswith('R') else phase) and
                     run.get('model_sha256') == cfg['model_sha256'] and run.get('code_sha256') == cfg['code_sha256'] and

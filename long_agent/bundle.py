@@ -11,6 +11,7 @@ import math
 import os
 import re
 import signal
+import shutil
 import subprocess
 import sys
 import time
@@ -48,7 +49,7 @@ def validate(config, run_id):
             config.get('factory') == 'long_agent.npu_runtime:factory' and
             config.get('run_authorized') is True and config.get('mode') in {'integrated','validation-only'},
             'explicit authorized frozen Batch A bundle required')
-    require(not ({'deadline_s','allocation_run_id'} & config.keys()), 'dynamic child fields cannot be pre-populated')
+    require(not ({'deadline_s','allocation_run_id','unattended_gate','unattended_gate_sha256'} & config.keys()), 'dynamic child fields cannot be pre-populated')
     for key in ('dataset_root','model_root','weight_audit','environment_manifest'):
         require(Path(config[key]).is_absolute(), f'absolute {key} path required')
     for key in ('data_sha256','sample_sha256','model_sha256','weight_audit_sha256','environment_sha256'):
@@ -105,6 +106,62 @@ def require_unattended(config):
                 evidence.resolve().is_relative_to(path.parent.resolve()) and sha256_file(evidence) == case.get('sha256'),
                 f"missing site evidence for {case.get('id')}; G4 blocked")
     return config['unattended_gate_sha256']
+
+
+def read_unattended_precheck(config):
+    """Read pre-reviewed U evidence. The real abort is still required in this allocation."""
+    path = Path(config.get('unattended_precheck','-'))
+    require(path.is_absolute() and path.is_file() and sha256_file(path) == config.get('unattended_precheck_sha256'),
+            'pinned unattended precheck not available')
+    report = load_json(path)
+    require(report.get('status') == 'PRECHECK_VERIFIED' and report.get('frozen_fingerprint') == config['frozen_fingerprint'] and
+            report.get('allocation_mode') == 'single-eight-card-bundle', 'unattended precheck fingerprint/scope mismatch')
+    cases = report.get('cases',[])
+    require(isinstance(cases,list) and len(cases) == 6 and {r.get('id') for r in cases} == {f'U{i}' for i in range(1,7)},
+            'unattended precheck U case index incomplete')
+    out = []
+    for case in cases:
+        live_abort = case['id'] in {'U4','U5'}
+        evidence = (path.parent/case.get('evidence','-')).resolve()
+        require(case.get('status') == ('PENDING_REAL_CHILD_CLEANUP' if live_abort else 'PASS') and
+                (live_abort or case.get('site_tested') is True) and
+                evidence.is_relative_to(path.parent.resolve()) and evidence.is_file() and
+                sha256_file(evidence) == case.get('sha256'), 'unattended precheck case is incomplete or drifted')
+        out.append((case,evidence))
+    return out
+
+
+def materialize_unattended(config, output):
+    # This file is finalized only after the actual in-allocation GPU child cleanup
+    # and the successful successor replay. Fixture/zero-card data alone cannot mint it.
+    proof = load_json(output/'G2-abort'/'verification.json')
+    successor = load_json(output/'G2-32'/'verification.json')
+    abort = proof.get('summary',{})
+    require(proof.get('status') == successor.get('status') == 'IN_ALLOCATION_PASS' and
+            abort.get('state') == 'ABORT_CONFIRMED' and abort.get('child_cleaned') is True and
+            abort.get('npu_contexts_cleaned') is True and abort.get('child_returncode') == -int(signal.SIGKILL) and
+            sha256_file(output/'G2-abort'/'abort-intent.json') == abort.get('witness_sha256'),
+            'actual assigned-device abort, cleanup and subsequent replay not confirmed')
+    cases = read_unattended_precheck(config)
+    gate_root = output/'unattended'
+    gate_root.mkdir(exist_ok=False)
+    final = []
+    for case,source in cases:
+        ident = case['id']
+        raw = gate_root/f'{ident}-precheck.json'
+        shutil.copyfile(source,raw)
+        require(sha256_file(raw) == case['sha256'], 'U evidence changed while being copied')
+        row = dict(id=ident,precheck_evidence=raw.name,precheck_sha256=case['sha256'],site_tested=True,status='PASS')
+        if ident in {'U4','U5'}:
+            row['real_own_child_abort'] = abort
+            row['real_successor_run_id'] = successor['run_id']
+        atomic_json(gate_root/f'{ident}.json',row)
+        final.append(dict(id=ident,site_tested=True,status='PASS',evidence=f'{ident}.json',
+                          sha256=sha256_file(gate_root/f'{ident}.json')))
+    path = gate_root/'gate.json'
+    atomic_json(path,dict(status='PASS',cases=final,frozen_fingerprint=config['frozen_fingerprint'],
+                allocation_mode='single-eight-card-bundle'))
+    return dict(unattended_gate=str(path),unattended_gate_sha256=sha256_file(path))
 
 
 def formal_limit(config, pilot_run, pilot_setup_wall, sample32, data):
@@ -179,6 +236,7 @@ class Stages:
         self.root,self.config,self.parent_run = root,config,parent_run
         self.task_id,self.devices,self.deadline = task_id,devices,deadline
         self.journal = root/'journal.jsonl'
+        self.formal_gate = {}
 
     def record(self, **event):
         with self.journal.open('ab') as f:
@@ -208,6 +266,9 @@ class Stages:
         else:
             actual_phase = 'G2-32' if phase == 'G2-abort' else phase
             ready = dict(self.config,allocation_run_id=self.parent_run,deadline_s=max(1,cap-10))
+            if phase == 'G4':
+                require_unattended(dict(self.config,**self.formal_gate))
+                ready.update(self.formal_gate)
             atomic_json(root/'config.json',ready)
             argv = base+['long_agent.supervisor',actual_phase,rid,str(root/'config.json'),str(out)]
         atomic_json(root/'intent.json',dict(step=step,phase=phase,run_id=rid,cap_s=cap,physical_ids=
@@ -336,6 +397,8 @@ def run(config, run_id, output, *, config_sha256):
         runner = Stages(root=output,config=config,parent_run=run_id,task_id=task,devices=physical,deadline=deadline)
         phase = 'input'
         dataset = Path(config['dataset_root'])
+        if config['mode'] == 'integrated':
+            read_unattended_precheck(config)
         require(sha256_file(dataset/'data.jsonl') == config['data_sha256'] and
                 sha256_file(dataset/'sample.jsonl') == config['sample_sha256'], 'frozen source data drift')
         require(sha256_file(Path(config['weight_audit'])) == config['weight_audit_sha256'], 'model weight manifest drift')
@@ -351,7 +414,8 @@ def run(config, run_id, output, *, config_sha256):
             verdict.update(status='PREREQUISITES_ONLY',formal_runs=0)
             return
         phase = 'unattended-release'
-        require_unattended(config)
+        runner.formal_gate = materialize_unattended(config,output)
+        require_unattended(dict(config,**runner.formal_gate))
         cap = estimate['per_full_cap_s']
         require(deadline-time.monotonic() >= 3*cap+CLEANUP_S, 'remaining Worker lease cannot fit three formal runs')
         for i in range(1,4):

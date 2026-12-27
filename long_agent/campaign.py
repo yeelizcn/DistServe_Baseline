@@ -144,6 +144,21 @@ def check_g4(config, step):
         raise ValueError('unattended gate not passed for the frozen configuration')
 
 
+def check_bundle_ready(step):
+    if step.get('phase') != 'bundle-A':
+        return
+    from .bundle import read_unattended_precheck, validate as validate_bundle
+    path = Path(step['task_config'])
+    if not path.is_absolute() or sha256_file(path) != step['task_config_sha256']:
+        raise ValueError('bundle task config checksum mismatch')
+    cfg = load_json(path)
+    validate_bundle(cfg,'bundle-preflight')
+    if step['timeout_s'] > cfg['max_worker_timeout_s']:
+        raise ValueError('bundle timeout request exceeds its frozen cap')
+    if cfg['mode'] == 'integrated':
+        read_unattended_precheck(cfg)
+
+
 def tick(config, ledger, adapter, permit):
     """One bounded pass: reconcile, observe, then submit eligible work.
 
@@ -222,8 +237,9 @@ def tick(config, ledger, adapter, permit):
             continue
         try:
             check_g4(config, step)
-        except (ValueError, OSError):
-            ledger.record(key, state='BLOCKED', reason='missing matched unattended gate')
+            check_bundle_ready(step)
+        except (ValueError, OSError, KeyError, TypeError):
+            ledger.record(key, state='BLOCKED', reason='missing matched unattended evidence or invalid bundle preflight')
             continue
         intent = intent_for(config, step)
         folder = ledger.root / intent['run_id']
