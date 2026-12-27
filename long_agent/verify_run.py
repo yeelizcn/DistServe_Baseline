@@ -9,6 +9,7 @@ from pathlib import Path
 from .artifacts import load_json, raw_digest, summarize, verify_files
 from .dataset import PROTOCOL, ValidationError, load_dataset
 from .supervisor import REQUIRED, subset
+from .verify_mechanism import verify_mechanism
 
 
 def compare_table(path: Path, expected: list[dict]):
@@ -31,7 +32,7 @@ def compare_table(path: Path, expected: list[dict]):
 
 def verify_run(root: Path, dataset_root: Path, *, fixture: bool = False, expected_run_id: str | None = None,
                expected_config_sha256: str | None = None):
-    verify_files(root, REQUIRED)
+    verify_files(root, REQUIRED | (set() if fixture else {'mechanism.jsonl'}))
     run, check, exit_status = (load_json(root / name) for name in ('run.json', 'validation.json', 'exit.json'))
     if run.get('protocol_id') != PROTOCOL or run.get('system') != 'DistServe' or run.get('seed') != 20261228:
         raise ValidationError('unexpected run context')
@@ -61,6 +62,8 @@ def verify_run(root: Path, dataset_root: Path, *, fixture: bool = False, expecte
         raise ValidationError('run or summary disagrees with raw timebase')
     for name in ('calls', 'sessions', 'tasks'):
         compare_table(root / f'{name}.csv', results[name])
+    if not fixture:
+        verify_mechanism(root, data, run)
     return results['summary']
 
 

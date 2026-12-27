@@ -40,15 +40,17 @@ class Worker:
     async def load(self,root,pages):
         self.model=await self.invoke(NPUQwen,root,self.index,pages)
 
-    async def step(self,x,offsets,pages,p):
-        return await self.invoke(lambda:self.model.step(x,offsets,pages,prefill=p))
+    async def step(self,x,offsets,pages,p,timing):
+        if timing:
+            return await self.invoke(lambda:self.model.step(x,offsets,pages,prefill=p,timing=True))
+        return await self.invoke(lambda:self.model.step(x,offsets,pages,prefill=p)), {}
 
     async def close(self):
         await asyncio.to_thread(self.thread.shutdown,wait=True,cancel_futures=True)
 
 
 class Runtime:
-    def __init__(self,device_map,model_root,output, *, prefill_pages=1536,decode_pages=4096):
+    def __init__(self,device_map,model_root,output, *, prefill_pages=1536,decode_pages=4096,trace_device_time=False):
         # Backend-specific selection must occur before importing DistServe's
         # otherwise CUDA-bound package initializer.
         from distserve.block_manager import BlockManager
@@ -72,6 +74,7 @@ class Runtime:
         self.transfer_bytes=0
         self.step_id=0
         self.trace=None
+        self.trace_device_time=trace_device_time
         self.closed=False
         par=SimpleNamespace(pipeline_parallel_size=1,tensor_parallel_size=1)
         cache=SimpleNamespace(block_size=16,max_num_blocks_per_req=512)
@@ -181,12 +184,13 @@ class Runtime:
             self.step_id+=1
             ident=self.step_id
             batch.start_one_iteration(time.monotonic())
-            output=await w.step(tokens,offsets,tables,p)
+            output,timing=await w.step(tokens,offsets,tables,p,self.trace_device_time and self.trace is not None)
             batch.finish_one_iteration(['']*len(output),output,time.monotonic())
             self.work_counts[self.device_map[w.index]]+=1
             self.record(dict(event='forward',forward_id=ident,stage='P' if p else 'D',replica=replica,
                              logical_device=w.index,engine_request_ids=ids,input_lengths=list(map(len,tokens)),
-                             positions=offsets,t_begin_ns=start,t_done_ns=time.perf_counter_ns()))
+                             positions=offsets,output_token_ids=output,t_begin_ns=start,t_done_ns=time.perf_counter_ns(),
+                             **timing))
             if p:
                 sch.on_finish_requests(batch)
             for req,token in zip(batch.requests,output):
@@ -262,7 +266,7 @@ class Runtime:
                     work_devices=[i for i,v in self.work_counts.items() if v],
                     actual_forward_calls=self.work_counts,p_to_d_transfers=self.transfers,
                     p_to_d_bytes=self.transfer_bytes, trace='mechanism.jsonl',
-                    timebase='host monotonic dispatch/return; not NPU kernel timestamps')
+                    timebase='host monotonic dispatch/return; optional NPU stream duration is per-device')
 
     async def close(self):
         self.closed=True
@@ -298,7 +302,7 @@ async def factory(config,output):
     import torch_npu
     if torch.npu.device_count()!=8:
         raise ValidationError('TorchNPU did not honor the NeuBox eight-device mapping')
-    runtime=Runtime(physical,model,output)
+    runtime=Runtime(physical,model,output,trace_device_time=config['_runtime_phase'] in {'G2-sample','G2-32'})
     runtime.task_id=task
     try:
         await runtime.start()

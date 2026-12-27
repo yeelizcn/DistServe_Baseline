@@ -107,12 +107,14 @@ class NPUQwen:
         import torch
         return torch.cat((a*u - b*x,b*w + a*y),dim=-1)
 
-    def step(self, inputs, offsets, block_tables, *, prefill: bool, topk: int = 0, write_cache: bool = True):
+    def step(self, inputs, offsets, block_tables, *, prefill: bool, topk: int = 0, write_cache: bool = True, timing: bool = False):
         torch, ops = self.torch, self.ops
         self.enter()
         packed = prepare(inputs,offsets,block_tables,prefill=prefill,num_pages=self.num_pages)
         if prefill and (len(inputs)>4 or len(packed.tokens)>16384):
             raise ValueError('P batch exceeds C1')
+        if timing and topk:
+            raise ValueError('timed batch and numerical probe modes are separate')
         if not prefill and not write_cache:
             raise ValueError("D must write its current token to the cache")
         if not prefill and len(inputs)>8:
@@ -130,7 +132,12 @@ class NPUQwen:
                 page_table=tensor([p+[p[-1]]*(width-len(p)) for p in packed.blocks],torch.int32)
             w=self.state
             linear=torch.nn.functional.linear
-            x=torch.nn.functional.embedding(tensor(packed.tokens),w['model.embed_tokens.weight'])
+            token_ids=tensor(packed.tokens)
+            if timing:
+                begin=torch.npu.Event(enable_timing=True)
+                end=torch.npu.Event(enable_timing=True)
+                begin.record()
+            x=torch.nn.functional.embedding(token_ids,w['model.embed_tokens.weight'])
             for l in range(48):
                 prefix=f'model.layers.{l}.'
                 def ww(k): return w[prefix+k]
@@ -160,12 +167,17 @@ class NPUQwen:
                 x=x+linear(gate*linear(norm,ww('mlp.up_proj.weight')),ww('mlp.down_proj.weight'))
             last=ops.npu_rms_norm(x.index_select(0,row),w['model.norm.weight'],epsilon=self.eps)[0]
             logits=linear(last,w['lm_head.weight'])
-            ids=logits.argmax(-1).cpu().tolist()
+            result_ids=logits.argmax(-1)
+            if timing:
+                end.record()
+            ids=result_ids.cpu().tolist()
             ranked=None
             if topk:
                 values, indices=logits.float().topk(topk,dim=-1)
                 ranked=[dict(ids=i, scores=v) for i,v in zip(indices.cpu().tolist(),values.cpu().tolist())]
             torch.npu.synchronize(self.dev)
+            if timing:
+                return ids, dict(npu_stream_ms=begin.elapsed_time(end))
             return (ids,ranked) if topk else ids
 
     def kv_sample(self, pages, length):

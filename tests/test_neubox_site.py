@@ -44,4 +44,5 @@ class TestSiteVerification(unittest.TestCase):
     def test_queued_is_not_release_or_failure(self):
         cli = MockNeuBox()
         cli.detail['status'] = 'queued'
-        self.assertEqual(cli.observe('a-task'), dict(state='QUEUED'))
+        cli.detail['devices'] = []
+        self.assertEqual(cli.observe('a-task'), dict(state='QUEUED', devices=[]))

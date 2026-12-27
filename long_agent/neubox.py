@@ -70,7 +70,7 @@ class NeuBox:
             raise ValueError('no unique matching Worker task state')
         state = rows[0].get('status')
         if state in ('queued', 'running'):
-            return dict(state=state.upper())
+            return dict(state=state.upper(), devices=list(rows[0].get('devices') or ()))
         if state not in ('completed', 'failed', 'cancelled'):
             return dict(state='UNKNOWN')
         detail = self.command('result', task)
@@ -131,6 +131,20 @@ class NeuBox:
         if sha256_file(config) != step['task_config_sha256']:
             return False
         inputs = load_json(config)
+        run = load_json(output / 'run.json')
+        detail = self.command('result', job['task_id'])
+        if (run.get('worker_task_id') != job['task_id'] or detail.get('task_id') != job['task_id'] or
+            detail.get('user_id') != self.owner or detail.get('status') != 'completed' or
+            run.get('model_sha256') != inputs.get('model_sha256') or run.get('code_sha256') != inputs.get('code_sha256')):
+            return False
+        assigned = set(detail.get('devices') or ())
+        cards = self.command('devices').get('devices')
+        if not isinstance(cards, list) or len(assigned) != 8:
+            return False
+        match = [c for c in cards if c.get('device') in assigned and
+                 c.get('mapping_certain') is True and not c.get('identity_ambiguous')]
+        if len(match) != 8 or sorted(c['npu_id'] for c in match) != run.get('device_map'):
+            return False
         verify_run(output, Path(inputs['dataset_root']), expected_run_id=job['run_id'],
                    expected_config_sha256=step['task_config_sha256'])
         return True

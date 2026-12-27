@@ -100,7 +100,7 @@ async def replay(data: Dataset, backend: Backend, emit: Callable[[dict], None], 
                             type(item.token_id) is not int or item.token_id < 0 or
                             item.stage != ('P' if seen == 1 else 'D')):
                             raise ValidationError('bad token index, ID, output budget, or producer stage')
-                        call_event('token', ts, rid, seq=seen, stage=item.stage)
+                        call_event('token', ts, rid, seq=seen, stage=item.stage, token_id=item.token_id)
                 if end is None:
                     raise ValidationError('backend stream closed without explicit complete response')
                 call_event('done', end_ns, rid, n_out=seen, H_used=end.h_used,

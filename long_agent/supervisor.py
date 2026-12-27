@@ -98,7 +98,7 @@ async def body(cfg, phase, run_id, output, cfg_sha):
     status = 'INVALID'
     try:
         start = time.monotonic_ns()
-        async with test_or_real_factory(cfg)(dict(cfg, _runtime_run_id=run_id), output) as runtime:
+        async with test_or_real_factory(cfg)(dict(cfg, _runtime_run_id=run_id, _runtime_phase=phase), output) as runtime:
             stage = 'verifying-runtime'
             devices = tuple(runtime.device_map)
             if not cfg['test_only'] and (len(devices) != 8 or len(set(devices)) != 8 or None in devices):
@@ -152,7 +152,7 @@ async def body(cfg, phase, run_id, output, cfg_sha):
         with suppress(asyncio.CancelledError, Exception):
             await heartbeat_task
         atomic_json(output / 'exit.json', dict(run_id=run_id, status=status, returncode=0 if status == 'COMPLETE' else 1))
-    names = REQUIRED | ({'mechanism.jsonl'} if (output / 'mechanism.jsonl').is_file() else set())
+    names = REQUIRED | (set() if cfg['test_only'] else {'mechanism.jsonl'})
     frozen_files(output, sorted(names))
 
 
