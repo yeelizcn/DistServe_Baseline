@@ -114,7 +114,6 @@ def main():
         raise RuntimeError('toolkit did not expose exactly the configured NPU device')
     torch.npu.set_device(0)
     dev = torch.device('npu:0')
-    rows = []
 
     def record(check, **fields):
         data = dict(check=check, worker_task_id=task, assigned_npu_ids=assigned, **fields)
@@ -122,7 +121,6 @@ def main():
             print(json.dumps(data), file=f, flush=True)
             os.fsync(f.fileno())
         print(json.dumps(data), flush=True)
-        rows.append(data)
 
     def error(obs, expected):
         return float((obs.cpu().float()-expected.float()).abs().max())
@@ -157,9 +155,9 @@ def main():
         kc = torch.zeros(paged_shape(5),device=dev,dtype=dtype)
         vc = torch.zeros(paged_shape(5),device=dev,dtype=dtype)
         slots = [*range(3*16,4*16),16,*range(4*16,5*16)]
-        rows = paged_rows(slots,torch,dev)
-        write_paged(kc,rows,k.to(dev))
-        write_paged(vc,rows,v.to(dev))
+        kv_row_indices = paged_rows(slots,torch,dev)
+        write_paged(kc,kv_row_indices,k.to(dev))
+        write_paged(vc,kv_row_indices,v.to(dev))
         table=torch.tensor([[3,1],[4,0]],dtype=torch.int32,device=dev)
         dq=rand(2,40,128)
         got=torch_npu.npu_fused_infer_attention_score(dq.reshape(2,1,-1).to(dev),kc,vc,
@@ -169,7 +167,10 @@ def main():
         e=error(got.reshape(2,40,128),ref)
         if not math.isfinite(e) or e>0.003: raise RuntimeError(f'paged attention max absolute error {e}')
         record('paged_d_attention',status='PASS',max_abs=e, cache_layout=list(kc.shape), cache_format='BnNBsD', kv_lengths=[17,16])
-    (a.out/'PASS').write_text(task+'\n',encoding='ascii')
+    with (a.out/'PASS').open('x',encoding='ascii') as done:
+        done.write(task+'\n')
+        done.flush()
+        os.fsync(done.fileno())
 
 
 if __name__=='__main__':
