@@ -108,6 +108,7 @@ def main():
     task, assigned = bind(a.run_id, 1, allocation_run_id=a.allocation_run_id)
     import torch
     import torch_npu
+    from .npu_qwen import paged_rows, paged_shape, write_paged
     torch.set_num_threads(2)
     if torch.npu.device_count() != 1:
         raise RuntimeError('toolkit did not expose exactly the configured NPU device')
@@ -151,12 +152,14 @@ def main():
         if not math.isfinite(e) or e>0.003: raise RuntimeError(f'packed attention max absolute error {e}')
         record('packed_p_attention', status='PASS', max_abs=e, members=[17,16])
 
-        # Non-contiguous block IDs and mixed 16/17 lengths. Direct tensor
-        # writes avoid assuming ScatterPaKvCache layout support in the probe.
-        kc = torch.zeros((5,16,8,128),device=dev,dtype=dtype)
-        vc = torch.zeros_like(kc)
-        kc[3].copy_(k[:16]); kc[1,0].copy_(k[16]); kc[4].copy_(k[17:])
-        vc[3].copy_(v[:16]); vc[1,0].copy_(v[16]); vc[4].copy_(v[17:])
+        # Non-contiguous block IDs and mixed 16/17 lengths. Use exactly the
+        # same BnNBsD layout and row writer as the production P→D executor.
+        kc = torch.zeros(paged_shape(5),device=dev,dtype=dtype)
+        vc = torch.zeros(paged_shape(5),device=dev,dtype=dtype)
+        slots = [*range(3*16,4*16),16,*range(4*16,5*16)]
+        rows = paged_rows(slots,torch,dev)
+        write_paged(kc,rows,k.to(dev))
+        write_paged(vc,rows,v.to(dev))
         table=torch.tensor([[3,1],[4,0]],dtype=torch.int32,device=dev)
         dq=rand(2,40,128)
         got=torch_npu.npu_fused_infer_attention_score(dq.reshape(2,1,-1).to(dev),kc,vc,
@@ -165,7 +168,7 @@ def main():
         ref=torch.cat([reference(dq[i:i+1],k[s:t],v[s:t]) for i,(s,t) in enumerate(((0,17),(17,33)))])
         e=error(got.reshape(2,40,128),ref)
         if not math.isfinite(e) or e>0.003: raise RuntimeError(f'paged attention max absolute error {e}')
-        record('paged_d_attention',status='PASS',max_abs=e, cache_layout=[5,16,8,128], kv_lengths=[17,16])
+        record('paged_d_attention',status='PASS',max_abs=e, cache_layout=list(kc.shape), cache_format='BnNBsD', kv_lengths=[17,16])
     (a.out/'PASS').write_text(task+'\n',encoding='ascii')
 
 

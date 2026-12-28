@@ -32,7 +32,8 @@ def verify_kernels(root, task_id, devices):
                                       r['status'] == 'PASS' for r in data), 'wrong kernel attempt/device or failed check')
     require(data[0]['dtype'] == 'torch.bfloat16' and '910' in data[0]['name'], 'kernel probe dtype/device mismatch')
     require(data[1]['members'] == [17,16] and data[2]['kv_lengths'] == [17,16] and
-            data[2]['cache_layout'] == [5,16,8,128], 'wrong test lengths or layout')
+            data[2]['cache_layout'] == [5,8,16,128] and data[2].get('cache_format') == 'BnNBsD',
+            'wrong test lengths or layout')
     errors = {r['check']: r['max_abs'] for r in data[1:]}
     require(all(type(x) in (int,float) and math.isfinite(x) and 0 <= x <= 0.003 for x in errors.values()),
             'invalid or out-of-tolerance attention error')

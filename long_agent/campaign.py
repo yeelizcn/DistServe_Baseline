@@ -264,7 +264,9 @@ def summarize(config, ledger):
     values = set(rows.values())
     if values == {'VALID'}:
         status = 'COMPLETE'
-    elif values & {'QUEUED', 'RUNNING', 'RETRY_WAIT', 'SUBMITTING'}:
+    elif values & {'QUEUED', 'RUNNING', 'RETRY_WAIT', 'SUBMITTING', 'CLEANUP_UNCONFIRMED'}:
+        # Worker terminal can precede sandbox or reservation teardown. Keep
+        # reconciling the same accepted ID, without releasing dependencies.
         status = 'ACTIVE'
     elif values & BLOCKERS:
         status = 'PARTIAL' if 'VALID' in values else 'BLOCKED'

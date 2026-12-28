@@ -106,6 +106,20 @@ class Controller(unittest.TestCase):
         self.assertEqual(self.tick()['a']['state'], 'CANCELLED')
         self.assertEqual(len(self.adapter.jobs), 2)
 
+    def test_terminal_failure_with_delayed_cleanup_keeps_observing_same_task(self):
+        self.cfg['steps'] = self.cfg['steps'][:1]
+        self.permit['max_attempts'] = 1
+        old = self.tick()['a']
+        self.adapter.states[old['task_id']] = dict(state='FAILED', resources_released=False,
+                                                   returncode=1, timed_out=False)
+        self.assertEqual(self.tick()['a']['state'], 'CLEANUP_UNCONFIRMED')
+        self.assertEqual(summarize(self.cfg, Ledger(self.root,self.cfg))['status'], 'ACTIVE')
+        self.adapter.states[old['task_id']]['resources_released'] = True
+        new = self.tick()['a']
+        self.assertEqual((new['state'],new['task_id'],new['run_id']), ('INVALID',old['task_id'],old['run_id']))
+        self.assertEqual(summarize(self.cfg, Ledger(self.root,self.cfg))['status'], 'BLOCKED')
+        self.assertEqual(len(self.adapter.jobs), 1)
+
     def test_bounded_retry_uses_new_id_only_after_proven_release(self):
         self.tick()
         failure = dict(state='FAILED', resources_released=False, retry_class='verified_transient', fingerprint='transient-x')

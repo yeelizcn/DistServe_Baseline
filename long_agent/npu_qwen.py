@@ -51,6 +51,36 @@ def prepare(inputs, offsets, block_tables, *, prefill: bool, num_pages: int) -> 
     return Packed(tokens,positions,slots,ends,lengths,pages)
 
 
+# Four-dimensional page attention on this site uses BnNBsD:
+# [block count, KV heads, tokens in the block, head dimension].
+KV_HEADS, PAGE_SIZE, HEAD_DIM = 8, 16, 128
+
+
+def paged_shape(num_pages: int) -> tuple[int, int, int, int]:
+    return num_pages, KV_HEADS, PAGE_SIZE, HEAD_DIM
+
+
+def paged_rows(slots, torch, device):
+    """Map logical token slots to flat (block, head, offset) storage rows.
+
+    Compute metadata on CPU, then move just the row IDs to the target. The
+    map is reused across all layers/ K and V; the page pool itself is never
+    transposed or copied for attention.
+    """
+    slots = torch.tensor(slots, dtype=torch.int64, device='cpu')
+    base = (slots // PAGE_SIZE) * (KV_HEADS * PAGE_SIZE) + slots % PAGE_SIZE
+    heads = torch.arange(KV_HEADS, dtype=torch.int64, device='cpu') * PAGE_SIZE
+    return (base[:, None] + heads).reshape(-1).to(device)
+
+
+def write_paged(cache, rows, kv):
+    cache.view(-1, HEAD_DIM).index_copy_(0, rows, kv.reshape(-1, HEAD_DIM))
+
+
+def paged_sample(cache, page, offset):
+    return cache[:,page,:,offset,:]
+
+
 class NPUQwen:
     """One complete model and KV pool on exactly one already-assigned logical NPU."""
 
@@ -85,7 +115,7 @@ class NPUQwen:
                         if list(w.shape)!=expected[k] or w.dtype!=torch.bfloat16:
                             raise ValueError(f'bad weight shape/dtype: {k}')
                         self.state[k] = w.to(self.dev, non_blocking=False)
-            self.key = torch.empty((48,pages,16,8,128),device=self.dev,dtype=torch.bfloat16)
+            self.key = torch.empty((48,*paged_shape(pages)),device=self.dev,dtype=torch.bfloat16)
             self.value = torch.empty_like(self.key)
             frequencies = 1.0/(cfg['rope_theta']**(torch.arange(0,128,2,dtype=torch.float32)/128))
             angles = torch.outer(torch.arange(8192,dtype=torch.float32),frequencies)
@@ -122,7 +152,7 @@ class NPUQwen:
         with torch.inference_mode():
             tensor = lambda x,dtype=torch.int64: torch.tensor(x,device=self.dev,dtype=dtype)
             pos=tensor(packed.positions)
-            slot=tensor(packed.slots)
+            rows=paged_rows(packed.slots,torch,self.dev) if write_cache else None
             cos=self.cos[pos].unsqueeze(1)
             sin=self.sin[pos].unsqueeze(1)
             row=tensor([i-1 for i in packed.endpoints])
@@ -150,8 +180,8 @@ class NPUQwen:
                 # Same paged storage is written by both stages, including the
                 # first generated token once it becomes D's input.
                 if write_cache:
-                    self.key[l].view(-1,8,128).index_copy_(0,slot,k)
-                    self.value[l].view(-1,8,128).index_copy_(0,slot,v)
+                    write_paged(self.key[l],rows,k)
+                    write_paged(self.value[l],rows,v)
                 if prefill:
                     h=ops.npu_fusion_attention(q,k,v,40,'TND',atten_mask=self.mask,scale=128**-0.5,
                                               keep_prob=1.,pre_tockens=2147483647,next_tockens=0,sparse_mode=3,
@@ -187,7 +217,7 @@ class NPUQwen:
         self.enter()
         torch=self.torch
         with torch.inference_mode():
-            return torch.stack([t[:,p,i,:,:] for t in (self.key,self.value)
+            return torch.stack([paged_sample(t,p,i) for t in (self.key,self.value)
                                 for p,i in ((pages[0],0),(pages[-1],(length-1)%16))]).cpu()
 
     def device_memory(self):
@@ -217,7 +247,7 @@ class NPUQwen:
         self.enter()
         if not pages or len(set(pages))!=len(pages) or any(not 0<=idx<self.num_pages for idx in pages):
             raise ValueError('invalid target pages')
-        if len(payload)!=2 or any(list(t.shape)!=[48,len(pages),16,8,128] or t.dtype!=torch.bfloat16
+        if len(payload)!=2 or any(tuple(t.shape)!=(48,*paged_shape(len(pages))) or t.dtype!=torch.bfloat16
                                   or t.device.type!='npu' for t in payload):
             raise ValueError('unexpected KV transfer payload')
         with torch.inference_mode():

@@ -22,12 +22,17 @@ class NumericsEvidence(unittest.TestCase):
         common = dict(worker_task_id=self.task, assigned_npu_ids=[3], status='PASS')
         cases = [dict(**common,check='device',dtype='torch.bfloat16',name='Ascend910B'),
                  dict(**common,check='packed_p_attention',members=[17,16],max_abs=.002),
-                 dict(**common,check='paged_d_attention',kv_lengths=[17,16],cache_layout=[5,16,8,128],max_abs=.003)]
+                 dict(**common,check='paged_d_attention',kv_lengths=[17,16],cache_layout=[5,8,16,128],cache_format='BnNBsD',max_abs=.003)]
         (self.root/'PASS').write_text(self.task+'\n',encoding='ascii')
         self.dump('checks.jsonl',cases)
         self.assertEqual(verify_kernels(self.root,self.task,[3])['errors']['packed_p_attention'],.002)
         with self.assertRaises(ValidationError):
             verify_kernels(self.root,self.task,[4])
+        cases[2]['cache_layout'] = [5,16,8,128]
+        self.dump('checks.jsonl',cases)
+        with self.assertRaises(ValidationError):
+            verify_kernels(self.root,self.task,[3])
+        cases[2]['cache_layout'] = [5,8,16,128]
         cases[1]['max_abs']=float('nan')
         self.dump('checks.jsonl',cases)
         with self.assertRaises(ValidationError):
